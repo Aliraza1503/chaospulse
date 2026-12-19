@@ -1,0 +1,98 @@
+services:
+  flaky-orders-api:
+    build:
+      context: ./samples/flaky-orders-api
+    container_name: chaospulse-flaky-orders
+    environment:
+      PORT: "4001"
+      BASE_LATENCY_MS: "18"
+      JITTER_MS: "12"
+      ERROR_5XX_RATE: "0.0"
+      MALFORMED_JSON_RATE: "0.0"
+    networks:
+      - chaospulse_net
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4001/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+  uncached-catalog-api:
+    build:
+      context: ./samples/uncached-catalog-api
+    container_name: chaospulse-uncached-catalog
+    environment:
+      PORT: "4002"
+      BASE_MS: "20"
+      PER_ITEM_MS: "2.2"
+      CPU_SPIN_ENABLED: "false"
+    networks:
+      - chaospulse_net
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4002/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+  engine:
+    build:
+      context: ./engine
+    image: chaospulse-engine:local
+    profiles: ["tools"]
+
+  api:
+    build:
+      context: ./api
+      dockerfile: Dockerfile
+    container_name: chaospulse-api
+    environment:
+      PORT: "3001"
+      HOST: "0.0.0.0"
+      SQLITE_DB_PATH: "/data/chaospulse.db"
+      CHAOSPULSE_SELF_URL: "http://127.0.0.1:3001"
+      CHAOSPULSE_ENGINE_BIN: "/usr/local/bin/chaospulse-engine"
+      CHAOSPULSE_ALLOW_PUBLIC: "false"
+      CHAOSPULSE_ALLOWED_HOSTS: "flaky-orders-api,uncached-catalog-api,api,localhost"
+      CHAOSPULSE_ALLOW_NODE_ENGINE_FALLBACK: "true"
+      ORDERS_API_URL: "http://flaky-orders-api:4001/orders"
+      CATALOG_API_URL: "http://uncached-catalog-api:4002/items?limit=50"
+    ports:
+      - "3001:3001"
+    volumes:
+      - chaospulse_data:/data
+    depends_on:
+      flaky-orders-api:
+        condition: service_healthy
+      uncached-catalog-api:
+        condition: service_healthy
+    networks:
+      - chaospulse_net
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3001/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  web:
+    build:
+      context: ./web
+    container_name: chaospulse-web
+    ports:
+      - "8080:80"
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - chaospulse_net
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+volumes:
+  chaospulse_data:
+
+networks:
+  chaospulse_net:
+    driver: bridge

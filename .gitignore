@@ -1,0 +1,30 @@
+# Node dependencies & builds
+node_modules/
+dist/
+coverage/
+*.log
+npm-debug.log*
+
+# SQLite WAL runtime database files
+api/data/
+*.db
+*.db-wal
+*.db-shm
+
+# C++ CMake build artifacts
+engine/build/
+build/
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+CTestTestfile.cmake
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
