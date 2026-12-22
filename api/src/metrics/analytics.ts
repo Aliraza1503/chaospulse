@@ -50,6 +50,23 @@ export interface RetryStormResult {
   affectedSeconds: number[];
 }
 
+export interface SloConfig {
+  availabilityTargetPct: number; // e.g. 99.0
+  p95TargetMs: number;           // e.g. 150
+}
+
+export interface SloResult {
+  availabilityTargetPct: number;
+  observedAvailabilityPct: number;
+  p95TargetMs: number;
+  observedP95Ms: number;
+  errorBudgetRemainingPct: number;
+  burnRate: number;
+  availabilityMet: boolean;
+  latencyMet: boolean;
+  passed: boolean;
+}
+
 export interface RunAnalyticsResult {
   totalSent: number;
   totalErrors: number;
@@ -73,6 +90,7 @@ export interface RunAnalyticsResult {
   cliff: CliffDetectionResult;
   mttr: MttrResult;
   retryStorm: RetryStormResult;
+  slo: SloResult;
 }
 
 export interface AbDeltaMetrics {
@@ -322,9 +340,48 @@ export function detectRetryStorm(samples: TelemetrySample[]): RetryStormResult {
   };
 }
 
+export function evaluateSlo(
+  overallErrorRate: number,
+  observedP95Ms: number,
+  sloCfg?: Partial<SloConfig>
+): SloResult {
+  const availabilityTargetPct = Math.max(
+    50,
+    Math.min(99.999, sloCfg?.availabilityTargetPct ?? 99.0)
+  );
+  const p95TargetMs = Math.max(1, Math.min(60_000, sloCfg?.p95TargetMs ?? 150));
+
+  const observedAvailabilityPct = Number(((1 - overallErrorRate) * 100).toFixed(2));
+  const allowedErrorRate = Math.max(1e-6, 1 - availabilityTargetPct / 100);
+  const burnRate = Number((overallErrorRate / allowedErrorRate).toFixed(2));
+  const errorBudgetRemainingPct = Number(
+    Math.max(-100, Math.min(100, (1 - overallErrorRate / allowedErrorRate) * 100)).toFixed(1)
+  );
+
+  const availabilityMet = observedAvailabilityPct >= availabilityTargetPct;
+  const latencyMet = observedP95Ms <= p95TargetMs;
+
+  return {
+    availabilityTargetPct,
+    observedAvailabilityPct,
+    p95TargetMs,
+    observedP95Ms: Number(observedP95Ms.toFixed(2)),
+    errorBudgetRemainingPct,
+    burnRate,
+    availabilityMet,
+    latencyMet,
+    passed: availabilityMet && latencyMet
+  };
+}
+
 export function analyzeRun(
   samples: TelemetrySample[],
-  scheduleCfg?: { profile?: string; spikeStartSec?: number; spikeDurationSec?: number }
+  scheduleCfg?: {
+    profile?: string;
+    spikeStartSec?: number;
+    spikeDurationSec?: number;
+    slo?: Partial<SloConfig>;
+  }
 ): RunAnalyticsResult {
   let totalSent = 0;
   let err4xx = 0;
@@ -369,10 +426,14 @@ export function analyzeRun(
   const mttr = calculateMttr(samples, scheduleCfg);
   const retryStorm = detectRetryStorm(samples);
 
+  const overallErrorRate = totalSent > 0 ? Number((totalErrors / totalSent).toFixed(4)) : 0;
+  const p95Median = Number(median(samples.map((s) => s.p95)).toFixed(2));
+  const slo = evaluateSlo(overallErrorRate, p95Median, scheduleCfg?.slo);
+
   return {
     totalSent,
     totalErrors,
-    overallErrorRate: totalSent > 0 ? Number((totalErrors / totalSent).toFixed(4)) : 0,
+    overallErrorRate,
     errorBreakdown: {
       err4xx,
       err429,
@@ -383,7 +444,7 @@ export function analyzeRun(
       droppedSaturation
     },
     p50Median: Number(median(samples.map((s) => s.p50)).toFixed(2)),
-    p95Median: Number(median(samples.map((s) => s.p95)).toFixed(2)),
+    p95Median,
     p99Max: Number(p99Max.toFixed(2)),
     cacheHitRate,
     staleFallbackCount,
@@ -391,7 +452,8 @@ export function analyzeRun(
     maxQueueLagMsP95: Number(maxQueueLagMsP95.toFixed(2)),
     cliff,
     mttr,
-    retryStorm
+    retryStorm,
+    slo
   };
 }
 

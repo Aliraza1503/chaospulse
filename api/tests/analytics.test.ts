@@ -6,7 +6,8 @@ import {
   calculateMttr,
   computeAbDeltas,
   detectRetryStorm,
-  detectSaturationCliff
+  detectSaturationCliff,
+  evaluateSlo
 } from '../src/metrics/analytics';
 
 function pt(elapsedSec: number, overrides: Partial<TelemetrySample> = {}): TelemetrySample {
@@ -125,5 +126,21 @@ describe('Analytics (Cliff, MTTR, Retry-Storm, A/B Deltas)', () => {
     assert.equal(deltas.deltaErrorRate, -0.185);
     assert.equal(deltas.hardenedCacheHitRate, 0.75);
     assert.ok(deltas.deltaP95Ms < 0);
+  });
+
+  it('evaluates SLO availability, p95 target, burn rate, and error budget', () => {
+    const pass = evaluateSlo(0.005, 85, { availabilityTargetPct: 99.0, p95TargetMs: 150 });
+    assert.equal(pass.passed, true);
+    assert.equal(pass.availabilityMet, true);
+    assert.equal(pass.latencyMet, true);
+    assert.equal(pass.burnRate, 0.5);
+    assert.equal(pass.errorBudgetRemainingPct, 50);
+
+    const fail = evaluateSlo(0.05, 220, { availabilityTargetPct: 99.0, p95TargetMs: 150 });
+    assert.equal(fail.passed, false);
+    assert.equal(fail.availabilityMet, false);
+    assert.equal(fail.latencyMet, false);
+    assert.equal(fail.burnRate, 5);
+    assert.equal(fail.errorBudgetRemainingPct, -100);
   });
 });

@@ -40,6 +40,12 @@ const proxyManager = new ChaosProxyManager((circuitEvent) => {
   broadcast('run:circuit', saved);
 });
 
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  next();
+});
 app.use(cors({ origin: config.corsOrigin }));
 // Keep raw body available for proxy forwarding while parsing JSON on /api/* routes
 app.use('/api', express.json({ limit: '1mb' }));
@@ -72,7 +78,13 @@ const ScheduleSchema = z.object({
   connectTimeoutMs: z.number().int().min(100).max(15_000).default(3000),
   gracePeriodMs: z.number().int().min(500).max(15_000).default(4000),
   expectJson: z.boolean().default(true),
-  arrivalJitterRatio: z.number().min(0).max(0.45).default(0)
+  arrivalJitterRatio: z.number().min(0).max(0.45).default(0),
+  slo: z
+    .object({
+      availabilityTargetPct: z.number().min(50).max(99.999).default(99.0),
+      p95TargetMs: z.number().min(1).max(60_000).default(150)
+    })
+    .optional()
 });
 
 const ChaosSchema = z.object({
@@ -82,7 +94,16 @@ const ChaosSchema = z.object({
   error5xxRate: z.number().min(0).max(1).default(0),
   malformedJsonRate: z.number().min(0).max(1).default(0),
   upstreamTimeoutMs: z.number().int().min(100).max(30_000).default(5000),
-  retryAfterSec: z.number().min(0).max(30).default(1)
+  retryAfterSec: z.number().min(0).max(30).default(1),
+  faultPlacement: z.enum(['upstream', 'ingress']).default('upstream'),
+  spikeOnlyFaults: z.boolean().default(false)
+});
+
+const LiveChaosPatchSchema = ChaosSchema.partial();
+
+const PairComparisonSchema = z.object({
+  baselineRunId: z.string().min(1),
+  hardenedRunId: z.string().min(1)
 });
 
 const ResilienceSchema = z.object({
@@ -178,10 +199,19 @@ async function launchRunExecution(params: {
     resilienceConfig: params.resilience as unknown as Record<string, unknown>
   });
 
+  const spikeWindow =
+    params.schedule.profile === 'spike' && params.schedule.spikeStartSec !== undefined
+      ? {
+          startSec: params.schedule.spikeStartSec,
+          endSec: params.schedule.spikeStartSec + (params.schedule.spikeDurationSec ?? 5)
+        }
+      : null;
+
   proxyManager.registerRun({
     runId,
     upstreamBaseUrl: target.baseUrl,
     chaos: { ...DEFAULT_CHAOS_CONFIG, ...params.chaos },
+    spikeWindow,
     resilience: params.resilience,
     seed: params.seed
   });
@@ -289,8 +319,173 @@ app.get('/api/health', (_req: Request, res: Response) => {
   });
 });
 
+async function pingTargetUrl(baseUrl: string): Promise<{
+  reachable: boolean;
+  statusCode: number | null;
+  rttMs: number;
+  error: string | null;
+}> {
+  const guard = await validateUpstreamTargetUrl(baseUrl);
+  if (!guard.ok) {
+    return { reachable: false, statusCode: null, rttMs: 0, error: `${guard.code}: ${guard.message}` };
+  }
+  const url = new URL(baseUrl);
+  const start = Date.now();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 2500);
+  try {
+    // Prefer /health on origin if available, fallback to baseUrl directly.
+    const resp = await fetch(`${url.origin}/health`, {
+      method: 'GET',
+      signal: controller.signal,
+      redirect: 'manual'
+    }).catch(() =>
+      fetch(baseUrl, {
+        method: 'GET',
+        signal: controller.signal,
+        redirect: 'manual'
+      })
+    );
+    const rttMs = Date.now() - start;
+    return { reachable: resp.status < 500, statusCode: resp.status, rttMs, error: null };
+  } catch (err) {
+    return {
+      reachable: false,
+      statusCode: null,
+      rttMs: Date.now() - start,
+      error: err instanceof Error ? err.message : String(err)
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+app.get('/api/overview', (_req: Request, res: Response) => {
+  const targets = db.listTargets();
+  const runs = db.listRuns({ limit: 200 });
+  const comparisons = db.listAbComparisons(50);
+
+  let totalRequestsTested = 0;
+  let completedRuns = 0;
+  let p95Acc = 0;
+  let p95Count = 0;
+  let sloPassedCount = 0;
+
+  for (const r of runs) {
+    if (r.status === 'completed') completedRuns += 1;
+    const sum = r.summary as {
+      totalSent?: number;
+      overallP95?: number;
+      analytics?: { slo?: { passed?: boolean } };
+    } | null;
+    if (sum?.totalSent) totalRequestsTested += sum.totalSent;
+    if (typeof sum?.overallP95 === 'number' && sum.overallP95 > 0) {
+      p95Acc += sum.overallP95;
+      p95Count += 1;
+    }
+    if (sum?.analytics?.slo?.passed) sloPassedCount += 1;
+  }
+
+  let bestErrorReductionPp = 0;
+  let bestP95ReductionPct = 0;
+  for (const c of comparisons) {
+    const d = c.deltas as {
+      baselineErrorRate?: number;
+      hardenedErrorRate?: number;
+      deltaP95Pct?: number | null;
+    };
+    if (typeof d.baselineErrorRate === 'number' && typeof d.hardenedErrorRate === 'number') {
+      const reductionPp = (d.baselineErrorRate - d.hardenedErrorRate) * 100;
+      if (reductionPp > bestErrorReductionPp) bestErrorReductionPp = reductionPp;
+    }
+    if (typeof d.deltaP95Pct === 'number' && d.deltaP95Pct < 0) {
+      const gain = Math.abs(d.deltaP95Pct);
+      if (gain > bestP95ReductionPct) bestP95ReductionPct = gain;
+    }
+  }
+
+  res.json({
+    stats: {
+      totalRuns: runs.length,
+      completedRuns,
+      totalRequestsTested,
+      avgP95Ms: p95Count > 0 ? Number((p95Acc / p95Count).toFixed(1)) : 0,
+      sloPassRatePct: completedRuns > 0 ? Number(((sloPassedCount / completedRuns) * 100).toFixed(1)) : 0,
+      bestErrorReductionPp: Number(bestErrorReductionPp.toFixed(1)),
+      bestP95ReductionPct: Number(bestP95ReductionPct.toFixed(1)),
+      totalTargets: targets.length,
+      totalComparisons: comparisons.length
+    },
+    recentRuns: runs.slice(0, 6),
+    latestComparison: comparisons[0] ?? null
+  });
+});
+
 app.get('/api/targets', (_req: Request, res: Response) => {
   res.json({ targets: db.listTargets() });
+});
+
+app.post('/api/targets/register-local', async (_req: Request, res: Response) => {
+  const existing = db.listTargets();
+  const created = [];
+  const locals = [
+    { name: 'Local Orders API', baseUrl: 'http://127.0.0.1:4001/orders', method: 'GET', expectJson: true },
+    { name: 'Local Catalog API', baseUrl: 'http://127.0.0.1:4002/items?limit=50', method: 'GET', expectJson: true }
+  ];
+  for (const item of locals) {
+    if (!existing.some((t) => t.baseUrl === item.baseUrl)) {
+      const t = db.createTarget({
+        id: `tgt_${crypto.randomUUID().slice(0, 8)}`,
+        name: item.name,
+        baseUrl: item.baseUrl,
+        method: item.method,
+        defaultHeaders: {},
+        defaultBody: null,
+        expectJson: item.expectJson
+      });
+      created.push(t);
+    }
+  }
+  res.json({ created, targets: db.listTargets() });
+});
+
+app.post('/api/targets/ping-all', async (_req: Request, res: Response) => {
+  const targets = db.listTargets();
+  const entries = await Promise.all(
+    targets.map(async (t) => [t.id, await pingTargetUrl(t.baseUrl)] as const)
+  );
+  res.json({ results: Object.fromEntries(entries) });
+});
+
+app.post('/api/targets/:id/ping', async (req: Request, res: Response) => {
+  const target = db.getTarget(req.params.id);
+  if (!target) {
+    res.status(404).json({ error: 'TARGET_NOT_FOUND' });
+    return;
+  }
+  const result = await pingTargetUrl(target.baseUrl);
+  res.json({ targetId: target.id, ...result });
+});
+
+app.put('/api/targets/:id', async (req: Request, res: Response) => {
+  const parsed = CreateTargetSchema.partial().safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() });
+    return;
+  }
+  if (parsed.data.baseUrl) {
+    const guard = await validateUpstreamTargetUrl(parsed.data.baseUrl);
+    if (!guard.ok) {
+      res.status(400).json({ error: guard.code, message: guard.message });
+      return;
+    }
+  }
+  const updated = db.updateTarget(req.params.id, parsed.data);
+  if (!updated) {
+    res.status(404).json({ error: 'TARGET_NOT_FOUND' });
+    return;
+  }
+  res.json({ target: updated });
 });
 
 app.post('/api/targets', async (req: Request, res: Response) => {
@@ -364,6 +559,21 @@ app.post('/api/runs', async (req: Request, res: Response) => {
     const e = err as Error & { statusCode?: number; code?: string };
     res.status(e.statusCode ?? 500).json({ error: e.code ?? 'RUN_LAUNCH_FAILED', message: e.message });
   }
+});
+
+app.patch('/api/runs/:id/chaos', (req: Request, res: Response) => {
+  const parsed = LiveChaosPatchSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() });
+    return;
+  }
+  const updated = proxyManager.updateRunChaos(req.params.id, parsed.data);
+  if (!updated) {
+    res.status(404).json({ error: 'ACTIVE_RUN_NOT_FOUND' });
+    return;
+  }
+  broadcast('run:chaos_updated', { runId: req.params.id, chaos: updated });
+  res.json({ ok: true, runId: req.params.id, chaos: updated });
 });
 
 app.post('/api/runs/:id/stop', (req: Request, res: Response) => {
@@ -470,7 +680,9 @@ app.post('/api/comparisons/ab', async (req: Request, res: Response) => {
     error5xxRate: 0.18,
     malformedJsonRate: 0.02,
     upstreamTimeoutMs: 2500,
-    retryAfterSec: 1
+    retryAfterSec: 1,
+    faultPlacement: 'upstream' as const,
+    spikeOnlyFaults: false
   };
 
   const baselineResilience = ResilienceSchema.parse({
@@ -606,6 +818,59 @@ app.post('/api/comparisons/ab', async (req: Request, res: Response) => {
     const e = err as Error & { statusCode?: number; code?: string };
     res.status(e.statusCode ?? 500).json({ error: e.code ?? 'AB_LAUNCH_FAILED', message: e.message });
   }
+});
+
+app.post('/api/comparisons/pair', (req: Request, res: Response) => {
+  const parsed = PairComparisonSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() });
+    return;
+  }
+  const baselineRun = db.getRun(parsed.data.baselineRunId);
+  const hardenedRun = db.getRun(parsed.data.hardenedRunId);
+  if (!baselineRun || !hardenedRun) {
+    res.status(404).json({ error: 'RUN_NOT_FOUND', message: 'One or both selected runs were not found.' });
+    return;
+  }
+  const bTel = db.getTelemetry(baselineRun.id);
+  const hTel = db.getTelemetry(hardenedRun.id);
+  const bAnalytics = analyzeRun(bTel, baselineRun.scheduleConfig as unknown as EngineScheduleConfig);
+  const hAnalytics = analyzeRun(hTel, hardenedRun.scheduleConfig as unknown as EngineScheduleConfig);
+  const deltas = computeAbDeltas(
+    bAnalytics,
+    hAnalytics,
+    baselineRun.summary as { overallP50?: number; overallP95?: number; overallP99?: number } | null,
+    hardenedRun.summary as { overallP50?: number; overallP95?: number; overallP99?: number } | null
+  );
+  const comparisonId = `cmp_${crypto.randomUUID().slice(0, 8)}`;
+  const report = generateAbComparisonReport(
+    comparisonId,
+    baselineRun,
+    hardenedRun,
+    bAnalytics,
+    hAnalytics,
+    deltas
+  );
+  const saved = db.createAbComparison({
+    id: comparisonId,
+    baselineRunId: baselineRun.id,
+    hardenedRunId: hardenedRun.id,
+    targetId: baselineRun.targetId,
+    seed: baselineRun.seed ?? 0,
+    deltas: deltas as unknown as Record<string, unknown>,
+    report: report.json as unknown as Record<string, unknown>,
+    reportMarkdown: report.markdown
+  });
+  res.status(201).json({ comparison: saved });
+});
+
+app.delete('/api/comparisons/:id', (req: Request, res: Response) => {
+  const ok = db.deleteAbComparison(req.params.id);
+  if (!ok) {
+    res.status(404).json({ error: 'COMPARISON_NOT_FOUND' });
+    return;
+  }
+  res.json({ ok: true });
 });
 
 app.get('/api/comparisons', (_req: Request, res: Response) => {

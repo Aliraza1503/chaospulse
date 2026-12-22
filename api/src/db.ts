@@ -320,6 +320,34 @@ export class ChaosPulseDb {
     return { ...input, createdAt };
   }
 
+  updateTarget(
+    id: string,
+    patch: Partial<Omit<TargetRecord, 'id' | 'createdAt'>>
+  ): TargetRecord | null {
+    const existing = this.getTarget(id);
+    if (!existing) return null;
+    const next: TargetRecord = {
+      ...existing,
+      ...patch
+    };
+    this.db
+      .prepare(`
+        UPDATE targets
+        SET name = ?, base_url = ?, method = ?, default_headers_json = ?, default_body = ?, expect_json = ?
+        WHERE id = ?
+      `)
+      .run(
+        next.name,
+        next.baseUrl,
+        next.method,
+        JSON.stringify(next.defaultHeaders ?? {}),
+        next.defaultBody ?? null,
+        next.expectJson ? 1 : 0,
+        id
+      );
+    return next;
+  }
+
   deleteTarget(id: string): boolean {
     const info = this.db.prepare('DELETE FROM targets WHERE id = ?').run(id);
     return info.changes > 0;
@@ -612,6 +640,11 @@ export class ChaosPulseDb {
       .prepare('SELECT * FROM ab_comparisons WHERE id = ?')
       .get(id) as Record<string, unknown> | undefined;
     return row ? this.mapComparison(row) : null;
+  }
+
+  deleteAbComparison(id: string): boolean {
+    const info = this.db.prepare('DELETE FROM ab_comparisons WHERE id = ?').run(id);
+    return info.changes > 0;
   }
 
   close(): void {

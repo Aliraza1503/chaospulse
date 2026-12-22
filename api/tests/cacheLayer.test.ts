@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { CacheLayer, buildCacheKey } from '../src/resilience/cacheLayer';
+import { ResiliencePipeline } from '../src/resilience/pipeline';
 
 describe('CacheLayer', () => {
   it('builds deterministic cache keys with sorted query params and Vary headers', () => {
@@ -96,5 +97,53 @@ describe('CacheLayer', () => {
     // Past maxStaleAgeMs -> MISS even when circuit OPEN
     now = 6_500;
     assert.equal(cache.lookup('k', { circuitOpen: true }).status, 'MISS');
+  });
+
+  it('prevents malformed fault responses from poisoning the cache and heals via stale-on-open', async () => {
+    const now = 10_000;
+    const pipeline = new ResiliencePipeline(
+      {
+        requestTimeoutBudgetMs: 2_000,
+        circuitBreaker: {
+          enabled: true,
+          minRequests: 2,
+          failureThreshold: 0.5,
+          consecutiveThreshold: 2,
+          resetTimeoutMs: 5_000
+        },
+        retryPolicy: { enabled: false },
+        cacheLayer: { enabled: true, ttlMs: 1_000, maxStaleAgeMs: 10_000, allowStaleOnOpen: true }
+      },
+      { nowFn: () => now }
+    );
+
+    // Faulty 200 malformed-json must NOT be cached and counts as a breaker failure
+    const bad = await pipeline.execute({ method: 'GET', path: '/orders' }, async () => ({
+      statusCode: 200,
+      headers: { 'content-type': 'application/json', 'x-chaospulse-fault': 'malformed-json' },
+      body: Buffer.from('{"broken')
+    }));
+    assert.equal(bad.cacheStatus, 'MISS');
+    assert.equal(pipeline.cacheLayer.size, 0);
+
+    // Second failure trips breaker OPEN
+    const bad2 = await pipeline.execute({ method: 'GET', path: '/orders' }, async () => ({
+      statusCode: 503,
+      headers: { 'x-chaospulse-fault': 'http-503' },
+      body: Buffer.from('{"error":"down"}')
+    }));
+    assert.equal(bad2.circuitState, 'OPEN');
+
+    // Seed a healthy cached entry before expiry and verify stale-on-open returns 200 STALE-FALLBACK
+    pipeline.cacheLayer.set('GET /orders', {
+      statusCode: 200,
+      headers: { 'content-type': 'application/json' },
+      body: Buffer.from('{"orders":[1]}')
+    });
+    const stale = await pipeline.execute({ method: 'GET', path: '/orders' }, async () => {
+      throw new Error('should not hit upstream while OPEN');
+    });
+    assert.equal(stale.payload.statusCode, 200);
+    assert.equal(stale.cacheStatus, 'HIT');
   });
 });

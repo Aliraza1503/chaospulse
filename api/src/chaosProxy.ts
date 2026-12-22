@@ -9,6 +9,8 @@ import { CircuitTransitionEvent } from './resilience/circuitBreaker';
 import { ResiliencePipeline, ResiliencePipelineConfig } from './resilience/pipeline';
 import { createMulberry32 } from './resilience/retryPolicy';
 
+export type FaultPlacement = 'upstream' | 'ingress';
+
 export interface ChaosFaultConfig {
   connectionResetRate: number; // 0..1
   latencyMs: number;
@@ -17,6 +19,8 @@ export interface ChaosFaultConfig {
   malformedJsonRate: number; // 0..1
   upstreamTimeoutMs: number;
   retryAfterSec?: number;
+  faultPlacement?: FaultPlacement;
+  spikeOnlyFaults?: boolean;
   seed?: number | null;
 }
 
@@ -28,6 +32,8 @@ export const DEFAULT_CHAOS_CONFIG: ChaosFaultConfig = {
   malformedJsonRate: 0,
   upstreamTimeoutMs: 5000,
   retryAfterSec: 1,
+  faultPlacement: 'upstream',
+  spikeOnlyFaults: false,
   seed: null
 };
 
@@ -52,6 +58,7 @@ interface ActiveRunProxy {
   runId: string;
   upstreamBaseUrl: URL;
   chaos: ChaosFaultConfig;
+  spikeWindow: { startSec: number; endSec: number } | null;
   pipeline: ResiliencePipeline;
   rng: () => number;
   startedAtMs: number;
@@ -234,6 +241,8 @@ function normalizeChaosConfig(raw?: Partial<ChaosFaultConfig>): ChaosFaultConfig
     malformedJsonRate: clamp01(raw?.malformedJsonRate, DEFAULT_CHAOS_CONFIG.malformedJsonRate),
     upstreamTimeoutMs: clampNum(raw?.upstreamTimeoutMs, DEFAULT_CHAOS_CONFIG.upstreamTimeoutMs, 100, 30_000),
     retryAfterSec: clampNum(raw?.retryAfterSec, 1, 0, 30),
+    faultPlacement: raw?.faultPlacement === 'ingress' ? 'ingress' : 'upstream',
+    spikeOnlyFaults: Boolean(raw?.spikeOnlyFaults),
     seed: raw?.seed === null || raw?.seed === undefined ? null : Math.floor(Number(raw.seed)) >>> 0
   };
 }
@@ -253,6 +262,7 @@ export class ChaosProxyManager {
     runId: string;
     upstreamBaseUrl: string;
     chaos?: Partial<ChaosFaultConfig>;
+    spikeWindow?: { startSec: number; endSec: number } | null;
     resilience?: Partial<ResiliencePipelineConfig>;
     seed?: number | null;
   }): void {
@@ -298,6 +308,7 @@ export class ChaosProxyManager {
       runId: params.runId,
       upstreamBaseUrl: new URL(params.upstreamBaseUrl),
       chaos,
+      spikeWindow: params.spikeWindow ?? null,
       pipeline,
       rng,
       startedAtMs,
@@ -332,6 +343,30 @@ export class ChaosProxyManager {
 
   hasRun(runId: string): boolean {
     return this.runs.has(runId);
+  }
+
+  updateRunChaos(runId: string, patch: Partial<ChaosFaultConfig>): ChaosFaultConfig | null {
+    const entry = this.runs.get(runId);
+    if (!entry) return null;
+    entry.chaos = normalizeChaosConfig({
+      ...entry.chaos,
+      ...patch,
+      seed: entry.chaos.seed
+    });
+    return { ...entry.chaos };
+  }
+
+  getRunChaos(runId: string): ChaosFaultConfig | null {
+    const entry = this.runs.get(runId);
+    return entry ? { ...entry.chaos } : null;
+  }
+
+  private areFaultsActive(entry: ActiveRunProxy): boolean {
+    if (!entry.chaos.spikeOnlyFaults || !entry.spikeWindow) {
+      return true;
+    }
+    const elapsedSec = (Date.now() - entry.startedAtMs) / 1000;
+    return elapsedSec >= entry.spikeWindow.startSec && elapsedSec < entry.spikeWindow.endSec;
   }
 
   getRunTotals(runId: string) {
@@ -450,70 +485,74 @@ export class ChaosProxyManager {
     }
 
     entry.proxyRequests += 1;
+    const faultsActive = this.areFaultsActive(entry);
+    const isIngressMode = entry.chaos.faultPlacement === 'ingress';
 
-    // 1. Fault stage 1: connectionResetRate -> destroy socket immediately
-    if (entry.chaos.connectionResetRate > 0 && entry.rng() < entry.chaos.connectionResetRate) {
-      entry.injectedFaults += 1;
-      entry.connResets += 1;
-      req.socket.destroy();
-      return;
-    }
+    // When faultPlacement === 'ingress', faults execute BEFORE the resilience pipeline
+    // (simulating edge/ingress loss). When 'upstream' (default), faults execute INSIDE
+    // upstreamCall so cache, circuit breaker, retry, and stale-on-open actively heal them.
+    if (isIngressMode && faultsActive) {
+      if (entry.chaos.connectionResetRate > 0 && entry.rng() < entry.chaos.connectionResetRate) {
+        entry.injectedFaults += 1;
+        entry.connResets += 1;
+        req.socket.destroy();
+        return;
+      }
 
-    // 2. Fault stage 2: latencyMs + jitterMs (Box-Muller Gaussian, clamped >= 0)
-    if (entry.chaos.latencyMs > 0 || entry.chaos.jitterMs > 0) {
-      const noise = entry.chaos.jitterMs > 0 ? gaussianSample(entry.rng) * entry.chaos.jitterMs : 0;
-      const delayMs = Math.max(0, Math.round(entry.chaos.latencyMs + noise));
-      if (delayMs > 0) {
-        await sleep(delayMs);
-        if (res.destroyed || req.destroyed) return;
+      if (entry.chaos.latencyMs > 0 || entry.chaos.jitterMs > 0) {
+        const noise = entry.chaos.jitterMs > 0 ? gaussianSample(entry.rng) * entry.chaos.jitterMs : 0;
+        const delayMs = Math.max(0, Math.round(entry.chaos.latencyMs + noise));
+        if (delayMs > 0) {
+          await sleep(delayMs);
+          if (res.destroyed || req.destroyed) return;
+        }
+      }
+
+      if (entry.chaos.error5xxRate > 0 && entry.rng() < entry.chaos.error5xxRate) {
+        const status = pickWeighted5xx(entry.rng);
+        entry.injectedFaults += 1;
+        entry.injected5xx += 1;
+        const body = Buffer.from(
+          JSON.stringify({
+            error: 'CHAOS_INJECTED_5XX',
+            runId,
+            status,
+            placement: 'ingress',
+            tsMs: Date.now()
+          })
+        );
+        entry.upstreamBytesOut += body.length;
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Length': String(body.length),
+          'X-ChaosPulse-Fault': `http-${status}`,
+          'X-ChaosPulse-Run-Id': runId
+        };
+        if (status === 503 && (entry.chaos.retryAfterSec ?? 0) > 0) {
+          headers['Retry-After'] = String(entry.chaos.retryAfterSec);
+        }
+        res.writeHead(status, headers);
+        res.end(body);
+        return;
+      }
+
+      if (entry.chaos.malformedJsonRate > 0 && entry.rng() < entry.chaos.malformedJsonRate) {
+        entry.injectedFaults += 1;
+        entry.injectedMalformed += 1;
+        const corrupt = Buffer.from('{"status":"ok","items":[{"id":"corrupt_');
+        entry.upstreamBytesOut += corrupt.length;
+        res.writeHead(200, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Length': String(corrupt.length),
+          'X-ChaosPulse-Fault': 'malformed-json',
+          'X-ChaosPulse-Run-Id': runId
+        });
+        res.end(corrupt);
+        return;
       }
     }
 
-    // 3. Fault stage 3: error5xxRate -> weighted 500/502/503 with Retry-After option
-    if (entry.chaos.error5xxRate > 0 && entry.rng() < entry.chaos.error5xxRate) {
-      const status = pickWeighted5xx(entry.rng);
-      entry.injectedFaults += 1;
-      entry.injected5xx += 1;
-      const body = Buffer.from(
-        JSON.stringify({
-          error: 'CHAOS_INJECTED_5XX',
-          runId,
-          status,
-          tsMs: Date.now()
-        })
-      );
-      entry.upstreamBytesOut += body.length;
-      const headers: Record<string, string> = {
-        'Content-Type': 'application/json; charset=utf-8',
-        'Content-Length': String(body.length),
-        'X-ChaosPulse-Fault': `http-${status}`,
-        'X-ChaosPulse-Run-Id': runId
-      };
-      if (status === 503 && (entry.chaos.retryAfterSec ?? 0) > 0) {
-        headers['Retry-After'] = String(entry.chaos.retryAfterSec);
-      }
-      res.writeHead(status, headers);
-      res.end(body);
-      return;
-    }
-
-    // 4. Fault stage 4: malformedJsonRate -> truncated/corrupted JSON body with 200 status
-    if (entry.chaos.malformedJsonRate > 0 && entry.rng() < entry.chaos.malformedJsonRate) {
-      entry.injectedFaults += 1;
-      entry.injectedMalformed += 1;
-      const corrupt = Buffer.from('{"status":"ok","items":[{"id":"corrupt_');
-      entry.upstreamBytesOut += corrupt.length;
-      res.writeHead(200, {
-        'Content-Type': 'application/json; charset=utf-8',
-        'Content-Length': String(corrupt.length),
-        'X-ChaosPulse-Fault': 'malformed-json',
-        'X-ChaosPulse-Run-Id': runId
-      });
-      res.end(corrupt);
-      return;
-    }
-
-    // 5. Upstream fetch wrapped in ResiliencePipeline (cache -> circuit breaker -> retry + single-flight)
+    // Upstream fetch wrapped in ResiliencePipeline (cache -> circuit breaker -> retry + single-flight)
     const upstreamUrl = this.buildUpstreamUrl(entry, req);
     const method = (req.method || 'GET').toUpperCase();
     const requestBody =
@@ -547,6 +586,63 @@ export class ChaosProxyManager {
           headers: req.headers
         },
         async (pipelineSignal): Promise<CacheEntryPayload> => {
+          // Upstream-mode fault injection executes behind cache/breaker/retry so resilience heals it.
+          const liveFaultsActive = !isIngressMode && this.areFaultsActive(entry);
+          if (liveFaultsActive) {
+            if (entry.chaos.latencyMs > 0 || entry.chaos.jitterMs > 0) {
+              const noise = entry.chaos.jitterMs > 0 ? gaussianSample(entry.rng) * entry.chaos.jitterMs : 0;
+              const delayMs = Math.max(0, Math.round(entry.chaos.latencyMs + noise));
+              if (delayMs > 0) {
+                await sleep(delayMs);
+                if (pipelineSignal.aborted) {
+                  throw Object.assign(new Error('Upstream timeout during chaos delay'), { name: 'AbortError' });
+                }
+              }
+            }
+
+            if (entry.chaos.connectionResetRate > 0 && entry.rng() < entry.chaos.connectionResetRate) {
+              entry.injectedFaults += 1;
+              entry.connResets += 1;
+              throw Object.assign(new Error('Chaos-injected ECONNRESET from upstream'), { code: 'ECONNRESET' });
+            }
+
+            if (entry.chaos.error5xxRate > 0 && entry.rng() < entry.chaos.error5xxRate) {
+              const status = pickWeighted5xx(entry.rng);
+              entry.injectedFaults += 1;
+              entry.injected5xx += 1;
+              const body = Buffer.from(
+                JSON.stringify({
+                  error: 'CHAOS_INJECTED_5XX',
+                  runId,
+                  status,
+                  placement: 'upstream',
+                  tsMs: Date.now()
+                })
+              );
+              const headers: Record<string, string> = {
+                'content-type': 'application/json; charset=utf-8',
+                'x-chaospulse-fault': `http-${status}`
+              };
+              if (status === 503 && (entry.chaos.retryAfterSec ?? 0) > 0) {
+                headers['retry-after'] = String(entry.chaos.retryAfterSec);
+              }
+              return { statusCode: status, headers, body };
+            }
+
+            if (entry.chaos.malformedJsonRate > 0 && entry.rng() < entry.chaos.malformedJsonRate) {
+              entry.injectedFaults += 1;
+              entry.injectedMalformed += 1;
+              return {
+                statusCode: 200,
+                headers: {
+                  'content-type': 'application/json; charset=utf-8',
+                  'x-chaospulse-fault': 'malformed-json'
+                },
+                body: Buffer.from('{"status":"ok","items":[{"id":"corrupt_')
+              };
+            }
+          }
+
           const timeoutController = new AbortController();
           const timeoutTimer = setTimeout(
             () => timeoutController.abort(),

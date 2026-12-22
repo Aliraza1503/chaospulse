@@ -1,5 +1,6 @@
 export type LoadProfile = 'constant' | 'ramp' | 'spike' | 'step';
 export type CircuitState = 'CLOSED' | 'OPEN' | 'HALF_OPEN';
+export type FaultPlacement = 'upstream' | 'ingress';
 
 export interface TargetRecord {
   id: string;
@@ -12,9 +13,33 @@ export interface TargetRecord {
   createdAt: string;
 }
 
+export interface TargetPingResult {
+  reachable: boolean;
+  statusCode: number | null;
+  rttMs: number;
+  error: string | null;
+}
+
 export interface StepStage {
   atSec: number;
   rps: number;
+}
+
+export interface SloConfig {
+  availabilityTargetPct: number;
+  p95TargetMs: number;
+}
+
+export interface SloResult {
+  availabilityTargetPct: number;
+  observedAvailabilityPct: number;
+  p95TargetMs: number;
+  observedP95Ms: number;
+  errorBudgetRemainingPct: number;
+  burnRate: number;
+  availabilityMet: boolean;
+  latencyMet: boolean;
+  passed: boolean;
 }
 
 export interface ScheduleConfig {
@@ -34,6 +59,7 @@ export interface ScheduleConfig {
   gracePeriodMs: number;
   expectJson: boolean;
   arrivalJitterRatio: number;
+  slo?: SloConfig;
 }
 
 export interface ChaosConfig {
@@ -44,6 +70,8 @@ export interface ChaosConfig {
   malformedJsonRate: number;
   upstreamTimeoutMs: number;
   retryAfterSec: number;
+  faultPlacement: FaultPlacement;
+  spikeOnlyFaults: boolean;
 }
 
 export interface ResilienceConfig {
@@ -171,6 +199,7 @@ export interface RunAnalytics {
     max5xxRateDuringStorm: number;
     affectedSeconds: number[];
   };
+  slo?: SloResult;
 }
 
 export interface RunRecord {
@@ -232,6 +261,22 @@ export interface AbComparisonRecord {
   report: Record<string, unknown>;
   reportMarkdown: string;
   createdAt: string;
+}
+
+export interface OverviewResponse {
+  stats: {
+    totalRuns: number;
+    completedRuns: number;
+    totalRequestsTested: number;
+    avgP95Ms: number;
+    sloPassRatePct: number;
+    bestErrorReductionPp: number;
+    bestP95ReductionPct: number;
+    totalTargets: number;
+    totalComparisons: number;
+  };
+  recentRuns: RunRecord[];
+  latestComparison: AbComparisonRecord | null;
 }
 
 export interface HealthResponse {

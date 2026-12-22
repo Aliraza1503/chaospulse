@@ -1,12 +1,14 @@
 import React, { useState } from 'react';
-import { Check, Copy, Download, FileText } from 'lucide-react';
+import { Check, Copy, Download, FileText, Terminal } from 'lucide-react';
 import { api } from '../lib/api';
+import { RunRecord } from '../types';
 
 interface Props {
   title: string;
   markdown: string;
-  runId: string | null;
+  run: RunRecord | null;
   comparisonId?: string | null;
+  onCopied?: (label: string) => void;
 }
 
 function renderInline(text: string): React.ReactNode[] {
@@ -55,20 +57,22 @@ function SafeMarkdownView({ markdown }: { markdown: string }) {
         i += 1;
       }
       nodes.push(
-        <table key={`tbl-${i}`} className="data-table" style={{ marginBottom: 12 }}>
-          <thead>
-            <tr>{headers.map((h, hi) => <th key={hi}>{h}</th>)}</tr>
-          </thead>
-          <tbody>
-            {bodyRows.map((row, ri) => (
-              <tr key={ri}>
-                {row.map((cell, ci) => (
-                  <td key={ci}>{renderInline(cell)}</td>
-                ))}
-              </tr>
-            ))}
-          </tbody>
-        </table>
+        <div key={`tbl-${i}`} className="table-wrap" style={{ marginBottom: 12 }}>
+          <table className="data-table">
+            <thead>
+              <tr>{headers.map((h, hi) => <th key={hi}>{h}</th>)}</tr>
+            </thead>
+            <tbody>
+              {bodyRows.map((row, ri) => (
+                <tr key={ri}>
+                  {row.map((cell, ci) => (
+                    <td key={ci}>{renderInline(cell)}</td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
       );
       continue;
     }
@@ -81,15 +85,16 @@ function SafeMarkdownView({ markdown }: { markdown: string }) {
       nodes.push(<blockquote key={`bq-${i}`}>{renderInline(line.slice(2))}</blockquote>);
     } else if (line.startsWith('- [x] ') || line.startsWith('- [ ] ')) {
       const checked = line.startsWith('- [x] ');
+      const cleaned = line.slice(6).replace(/\s*\(`(?:PASS|GAP|WARN)`\):/, ':');
       nodes.push(
         <div key={`chk-${i}`} className="md-check">
           <span className={`badge ${checked ? 'badge-ok' : 'badge-warn'}`}>{checked ? 'PASS' : 'GAP'}</span>
-          <span>{renderInline(line.slice(6))}</span>
+          <span>{renderInline(cleaned)}</span>
         </div>
       );
     } else if (line.startsWith('- ')) {
       nodes.push(
-        <div key={`li-${i}`} style={{ paddingLeft: 12, fontSize: 12, marginBottom: 2 }}>
+        <div key={`li-${i}`} style={{ paddingLeft: 12, fontSize: 12.5, marginBottom: 3 }}>
           • {renderInline(line.slice(2))}
         </div>
       );
@@ -103,13 +108,30 @@ function SafeMarkdownView({ markdown }: { markdown: string }) {
   return <div className="md-view">{nodes}</div>;
 }
 
-export const DiagnosticReport: React.FC<Props> = ({ title, markdown, runId, comparisonId }) => {
-  const [copied, setCopied] = useState(false);
+export const DiagnosticReport: React.FC<Props> = ({ title, markdown, run, comparisonId, onCopied }) => {
+  const [copied, setCopied] = useState<'md' | 'curl' | null>(null);
+  const runId = run?.id ?? null;
 
-  const handleCopy = async () => {
-    await navigator.clipboard.writeText(markdown);
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 1800);
+  const curlSnippet = run
+    ? `curl -X POST http://localhost:3001/api/comparisons/ab \\\n  -H "Content-Type: application/json" \\\n  -d '${JSON.stringify(
+        {
+          targetId: run.targetId,
+          seed: run.seed ?? 42,
+          labelPrefix: run.label,
+          schedule: run.scheduleConfig,
+          chaos: run.chaosConfig,
+          hardenedResilience: run.resilienceConfig
+        },
+        null,
+        2
+      )}'`
+    : '';
+
+  const copyText = async (text: string, kind: 'md' | 'curl', label: string) => {
+    await navigator.clipboard.writeText(text);
+    setCopied(kind);
+    onCopied?.(label);
+    window.setTimeout(() => setCopied(null), 1800);
   };
 
   const handleDownloadMd = () => {
@@ -129,17 +151,22 @@ export const DiagnosticReport: React.FC<Props> = ({ title, markdown, runId, comp
       : null;
 
   return (
-    <div className="panel">
-      <div className="panel-header">
-        <span className="panel-title">
-          <FileText size={14} className="text-cyan" />
-          {title}
-        </span>
+    <div className="page">
+      <div className="flex-between wrap">
+        <div>
+          <h1 style={{ margin: 0, fontSize: 19, fontWeight: 700, letterSpacing: '-0.025em' }}>
+            {title}
+          </h1>
+          <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 2 }}>
+            Deterministic root-cause verdict, evidence table, concrete config patch, and replay metadata.
+          </div>
+        </div>
+
         {markdown && (
-          <div className="inline-flex">
-            <button type="button" className="btn btn-sm" onClick={handleCopy}>
-              {copied ? <Check size={11} className="text-emerald" /> : <Copy size={11} />}
-              {copied ? 'Copied' : 'Copy MD'}
+          <div className="inline-flex wrap">
+            <button type="button" className="btn btn-sm" onClick={() => copyText(markdown, 'md', 'Markdown report copied')}>
+              {copied === 'md' ? <Check size={11} className="text-emerald" /> : <Copy size={11} />}
+              {copied === 'md' ? 'Copied' : 'Copy MD'}
             </button>
             <button type="button" className="btn btn-sm" onClick={handleDownloadMd}>
               <Download size={11} /> .md
@@ -157,15 +184,37 @@ export const DiagnosticReport: React.FC<Props> = ({ title, markdown, runId, comp
           </div>
         )}
       </div>
-      <div className="panel-body">
-        {!markdown ? (
-          <div className="empty-state">
-            Select a completed run or A/B comparison to inspect the deterministic root-cause report and config patch.
-          </div>
-        ) : (
-          <SafeMarkdownView markdown={markdown} />
-        )}
+
+      <div className="panel">
+        <div className="panel-body">
+          {!markdown ? (
+            <div className="empty-state">
+              <div className="empty-icon"><FileText size={18} /></div>
+              <div>Select a completed run or A/B benchmark to view its diagnostic report.</div>
+            </div>
+          ) : (
+            <SafeMarkdownView markdown={markdown} />
+          )}
+        </div>
       </div>
+
+      {curlSnippet && (
+        <div className="panel">
+          <div className="panel-header">
+            <span className="panel-title">
+              <Terminal size={14} className="text-cyan" />
+              Reproducible CLI Command (cURL)
+            </span>
+            <button type="button" className="btn btn-sm" onClick={() => copyText(curlSnippet, 'curl', 'cURL command copied')}>
+              {copied === 'curl' ? <Check size={11} className="text-emerald" /> : <Copy size={11} />}
+              {copied === 'curl' ? 'Copied' : 'Copy cURL'}
+            </button>
+          </div>
+          <div className="panel-body">
+            <pre className="code-block" style={{ margin: 0 }}><code>{curlSnippet}</code></pre>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

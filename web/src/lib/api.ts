@@ -3,10 +3,12 @@ import {
   ChaosConfig,
   CircuitEvent,
   HealthResponse,
+  OverviewResponse,
   ResilienceConfig,
   RunAnalytics,
   RunRecord,
   ScheduleConfig,
+  TargetPingResult,
   TargetRecord,
   TelemetryPoint
 } from '../types';
@@ -36,6 +38,7 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   getHealth: () => requestJson<HealthResponse>('/api/health'),
+  getOverview: () => requestJson<OverviewResponse>('/api/overview'),
 
   listTargets: () => requestJson<{ targets: TargetRecord[] }>('/api/targets'),
 
@@ -50,8 +53,32 @@ export const api = {
       body: JSON.stringify(payload)
     }),
 
+  updateTarget: (
+    id: string,
+    payload: Partial<{ name: string; baseUrl: string; method: string; expectJson: boolean }>
+  ) =>
+    requestJson<{ target: TargetRecord }>(`/api/targets/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload)
+    }),
+
   deleteTarget: (id: string) =>
     requestJson<{ ok: boolean }>(`/api/targets/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  registerLocalTargets: () =>
+    requestJson<{ created: TargetRecord[]; targets: TargetRecord[] }>('/api/targets/register-local', {
+      method: 'POST'
+    }),
+
+  pingTarget: (id: string) =>
+    requestJson<{ targetId: string } & TargetPingResult>(`/api/targets/${encodeURIComponent(id)}/ping`, {
+      method: 'POST'
+    }),
+
+  pingAllTargets: () =>
+    requestJson<{ results: Record<string, TargetPingResult> }>('/api/targets/ping-all', {
+      method: 'POST'
+    }),
 
   listRuns: (params?: { status?: string; search?: string; limit?: number }) => {
     const qs = new URLSearchParams();
@@ -84,6 +111,15 @@ export const api = {
       body: JSON.stringify(payload)
     }),
 
+  patchRunChaos: (id: string, patch: Partial<ChaosConfig>) =>
+    requestJson<{ ok: boolean; runId: string; chaos: ChaosConfig }>(
+      `/api/runs/${encodeURIComponent(id)}/chaos`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(patch)
+      }
+    ),
+
   stopRun: (id: string) =>
     requestJson<{ ok: boolean }>(`/api/runs/${encodeURIComponent(id)}/stop`, { method: 'POST' }),
 
@@ -115,6 +151,15 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload)
     }),
+
+  pairComparison: (baselineRunId: string, hardenedRunId: string) =>
+    requestJson<{ comparison: AbComparisonRecord }>('/api/comparisons/pair', {
+      method: 'POST',
+      body: JSON.stringify({ baselineRunId, hardenedRunId })
+    }),
+
+  deleteComparison: (id: string) =>
+    requestJson<{ ok: boolean }>(`/api/comparisons/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
   listComparisons: () => requestJson<{ comparisons: AbComparisonRecord[] }>('/api/comparisons'),
 

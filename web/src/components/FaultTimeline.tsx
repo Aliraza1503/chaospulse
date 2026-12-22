@@ -22,8 +22,7 @@ export const FaultTimeline: React.FC<Props> = ({ telemetry }) => {
     err5xx: t.err5xx,
     timeouts: t.timeouts,
     connResets: t.connResets,
-    badJson: t.badJson,
-    injectedFaults: t.injectedFaults
+    badJson: t.badJson
   }));
 
   const totals = telemetry.reduce(
@@ -41,38 +40,38 @@ export const FaultTimeline: React.FC<Props> = ({ telemetry }) => {
       <div className="panel-header">
         <span className="panel-title">
           <Flame size={14} className="text-red" />
-          Fault Injection Timeline
+          Fault Breakdown Timeline
         </span>
-        <span className="mono text-muted" style={{ fontSize: 10 }}>
+        <span className="panel-subtitle">
           5xx:{totals.err5xx} · TO:{totals.timeouts} · RST:{totals.connResets} · JSON:{totals.badJson}
         </span>
       </div>
       <div className="panel-body">
         {data.length === 0 ? (
-          <div className="empty-state" style={{ padding: '24px 8px' }}>
-            Fault breakdown appears once ticks arrive.
+          <div className="empty-state" style={{ padding: '32px 8px' }}>
+            Fault breakdown appears once 1 Hz telemetry arrives.
           </div>
         ) : (
-          <div className="chart-box-sm" style={{ height: 220 }}>
+          <div className="chart-box-sm" style={{ height: 265 }}>
             <ResponsiveContainer width="100%" height="100%">
               <BarChart data={data}>
-                <CartesianGrid stroke="#1f2937" strokeDasharray="3 3" />
-                <XAxis dataKey="elapsedSec" stroke="#64748b" fontSize={10} />
-                <YAxis stroke="#64748b" fontSize={10} allowDecimals={false} />
+                <CartesianGrid stroke="rgba(255,255,255,0.05)" strokeDasharray="3 3" />
+                <XAxis dataKey="elapsedSec" stroke="#647084" fontSize={10} />
+                <YAxis stroke="#647084" fontSize={10} allowDecimals={false} />
                 <Tooltip
                   contentStyle={{
-                    backgroundColor: '#0d131d',
-                    border: '1px solid #334155',
-                    borderRadius: '6px',
+                    backgroundColor: '#0b0e14',
+                    border: '1px solid rgba(255,255,255,0.14)',
+                    borderRadius: '8px',
                     fontSize: '11px',
                     fontFamily: "'JetBrains Mono', monospace"
                   }}
                 />
-                <Legend wrapperStyle={{ fontSize: 10 }} />
-                <Bar dataKey="err5xx" stackId="a" name="HTTP 5xx" fill="#ef4444" isAnimationActive={false} />
+                <Legend wrapperStyle={{ fontSize: 10.5 }} />
+                <Bar dataKey="err5xx" stackId="a" name="HTTP 5xx" fill="#f43f5e" radius={[0, 0, 0, 0]} isAnimationActive={false} />
                 <Bar dataKey="timeouts" stackId="a" name="Timeouts" fill="#f59e0b" isAnimationActive={false} />
                 <Bar dataKey="connResets" stackId="a" name="TCP Resets" fill="#fb7185" isAnimationActive={false} />
-                <Bar dataKey="badJson" stackId="a" name="Bad JSON" fill="#a855f7" isAnimationActive={false} />
+                <Bar dataKey="badJson" stackId="a" name="Bad JSON" fill="#a78bfa" radius={[3, 3, 0, 0]} isAnimationActive={false} />
               </BarChart>
             </ResponsiveContainer>
           </div>
